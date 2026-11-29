@@ -1,0 +1,30 @@
+[Unit]
+Description=Snap Management web UI
+After=network.target snapd.socket
+Wants=snapd.socket
+
+[Service]
+Type=simple
+# snapd only accepts service start/stop from root (uid 0) clients.
+User=root
+ExecStart=/usr/local/bin/snap-management serve
+StateDirectory=snap-management
+Environment=SNAPMGMT_DATABASE=/var/lib/snap-management/snap-management.db
+Environment=SNAPMGMT_BIND=127.0.0.1:8080
+# Serve behind an HTTPS reverse proxy, then enable these:
+#Environment=SNAPMGMT_COOKIE_SECURE=true
+#Environment=SNAPMGMT_TRUST_PROXY=true
+Restart=on-failure
+
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

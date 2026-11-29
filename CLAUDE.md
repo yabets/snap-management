@@ -40,3 +40,15 @@ cargo clippy
 cargo fmt
 cargo check
 ```
+
+## Code layout
+
+- `src/snapd.rs`: `SnapdApi` trait + Unix-socket client (hyper). Async changes are polled until ready.
+- `src/roles.rs`: `Role` → `Permission` mapping. Handlers check permissions, not roles.
+- `src/auth.rs`: `password` (argon2), `local` provider, `sessions` (hashed tokens + CSRF token).
+- `src/users.rs`: user CRUD, last-admin protection. `src/audit.rs`: DB + syslog audit log.
+- `src/web/`: router, `CurrentUser` extractor (auth + CSRF), handlers, maud views; `tests.rs` uses a fake `SnapdApi`.
+- `static/`: vendored htmx, CSS, and a small JS for error banners (embedded via `include_bytes!`).
+- `migrations/`: sqlx migrations, run automatically on startup.
+
+Every new user-facing action must call `CurrentUser::require` and record an `audit::Event`.

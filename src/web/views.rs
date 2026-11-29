@@ -1,0 +1,292 @@
+//! HTML rendering. Full pages wrap partials; HTMX requests get the partials.
+
+use std::collections::BTreeMap;
+
+use maud::{html, Markup, DOCTYPE};
+
+use super::CurrentUser;
+use crate::audit::Entry;
+use crate::roles::{Permission, Role};
+use crate::snapd::{Service, Snap};
+use crate::users::User;
+
+pub enum Flash {
+    Ok(String),
+    Err(String),
+}
+
+fn flash(f: Option<&Flash>) -> Markup {
+    html! {
+        @match f {
+            Some(Flash::Ok(m)) => div.flash.ok role="status" { (m) },
+            Some(Flash::Err(m)) => div.flash.err role="alert" { (m) },
+            None => {},
+        }
+    }
+}
+
+fn fmt_ts(ts: i64) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+        .unwrap_or_else(|| ts.to_string())
+}
+
+const HTMX_CONFIG: &str =
+    r#"{"includeIndicatorStyles":false,"allowEval":false,"allowScriptTags":false}"#;
+
+pub fn layout(title: &str, cu: Option<&CurrentUser>, active: &str, body: Markup) -> Markup {
+    let csrf = cu.map(|c| serde_json::json!({ "X-CSRF-Token": c.csrf_token }).to_string());
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="htmx-config" content=(HTMX_CONFIG);
+                title { (title) " · Snap Management" }
+                link rel="stylesheet" href="/static/app.css";
+                script src="/static/htmx.min.js" {}
+                script src="/static/app.js" {}
+            }
+            body hx-headers=[csrf] {
+                @if let Some(cu) = cu {
+                    header.top {
+                        span.brand { "Snap Management" }
+                        nav {
+                            a.active[active == "snaps"] href="/snaps" { "Snaps" }
+                            @if cu.can(Permission::ViewAudit) {
+                                a.active[active == "audit"] href="/audit" { "Audit log" }
+                            }
+                            @if cu.can(Permission::ManageUsers) {
+                                a.active[active == "users"] href="/users" { "Users" }
+                            }
+                        }
+                        span.who {
+                            (cu.user.username) " "
+                            span.badge.role { (cu.user.role) }
+                            button.link hx-post="/logout" { "Sign out" }
+                        }
+                    }
+                }
+                div id="error-flash" class="flash err" hidden role="alert" {}
+                main { (body) }
+            }
+        }
+    }
+}
+
+pub fn login(error: Option<&str>, username: &str) -> Markup {
+    layout(
+        "Sign in",
+        None,
+        "",
+        html! {
+            form.card.login method="post" action="/login" {
+                h1 { "Snap Management" }
+                @if let Some(e) = error { div.flash.err role="alert" { (e) } }
+                label { "Username" input name="username" value=(username) autocomplete="username" required autofocus; }
+                label { "Password" input name="password" type="password" autocomplete="current-password" required; }
+                button.primary type="submit" { "Sign in" }
+            }
+        },
+    )
+}
+
+pub fn snaps_page(cu: &CurrentUser, table: Markup) -> Markup {
+    layout(
+        "Snaps",
+        Some(cu),
+        "snaps",
+        html! {
+            div.toolbar {
+                h1 { "Installed snaps" }
+                span id="snaps-busy" class="htmx-indicator" { "Working…" }
+                button hx-get="/snaps/table" hx-target="#snaps" hx-indicator="#snaps-busy" { "Refresh" }
+            }
+            div id="snaps" { (table) }
+        },
+    )
+}
+
+pub fn snaps_table(
+    snaps: &[Snap],
+    services: &[Service],
+    can_control: bool,
+    f: Option<&Flash>,
+) -> Markup {
+    let mut by_snap: BTreeMap<&str, Vec<&Service>> = BTreeMap::new();
+    for s in services {
+        by_snap.entry(s.snap.as_str()).or_default().push(s);
+    }
+    html! {
+        (flash(f))
+        @if snaps.is_empty() {
+            p.empty { "No snaps installed." }
+        } @else {
+            div.scroll {
+            table.snaps {
+                thead { tr { th { "Name" } th { "Version" } th { "Rev" } th { "Channel" } th { "Services" } } }
+                tbody {
+                    @for snap in snaps {
+                        @let svcs = by_snap.get(snap.name.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+                        tr {
+                            td {
+                                strong { (snap.name) }
+                                @if !snap.summary.is_empty() { div.muted { (snap.summary) } }
+                            }
+                            td { (snap.version) }
+                            td { (snap.revision) }
+                            td { (snap.tracking_channel.as_deref().unwrap_or("—")) }
+                            td {
+                                @if svcs.is_empty() {
+                                    span.muted { "—" }
+                                } @else {
+                                    ul.services {
+                                        @for svc in svcs {
+                                            li {
+                                                @if svc.active { span.badge.active { "active" } }
+                                                @else { span.badge.inactive { "inactive" } }
+                                                code { (svc.name) }
+                                                @if !svc.enabled { span.muted { " (disabled at boot)" } }
+                                                @if can_control {
+                                                    (action_buttons(&svc.qualified_name(), svc.active, None))
+                                                }
+                                            }
+                                        }
+                                    }
+                                    @if can_control && svcs.len() > 1 {
+                                        div.all { "All services: " (action_buttons(&snap.name, false, Some(()))) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+}
+
+/// `both` shows start and stop regardless of current state (used for "all services").
+fn action_buttons(name: &str, active: bool, both: Option<()>) -> Markup {
+    let vals = serde_json::json!({ "name": name }).to_string();
+    let show_start = both.is_some() || !active;
+    let show_stop = both.is_some() || active;
+    html! {
+        span.actions {
+            @if show_start {
+                button.small hx-post="/services/start" hx-vals=(vals) hx-target="#snaps"
+                    hx-indicator="#snaps-busy" hx-disabled-elt="#snaps button" { "Start" }
+            }
+            @if show_stop {
+                button.small.danger hx-post="/services/stop" hx-vals=(vals) hx-target="#snaps"
+                    hx-indicator="#snaps-busy" hx-disabled-elt="#snaps button"
+                    hx-confirm=(format!("Stop {name}?")) { "Stop" }
+            }
+        }
+    }
+}
+
+pub fn audit_page(cu: &CurrentUser, entries: &[Entry], page: i64, more: bool) -> Markup {
+    layout(
+        "Audit log",
+        Some(cu),
+        "audit",
+        html! {
+            div.toolbar { h1 { "Audit log" } }
+            @if entries.is_empty() {
+                p.empty { "No events recorded yet." }
+            } @else {
+                div.scroll {
+                table.audit {
+                    thead { tr { th { "Time" } th { "User" } th { "Action" } th { "Target" } th { "Outcome" } th { "Detail" } th { "From" } } }
+                    tbody {
+                        @for e in entries {
+                            tr {
+                                td.nowrap { (fmt_ts(e.ts)) }
+                                td { (e.username) }
+                                td { code { (e.action) } }
+                                td { (e.target.as_deref().unwrap_or("")) }
+                                td { span class={ "badge " (e.outcome) } { (e.outcome) } }
+                                td.detail { (e.detail.as_deref().unwrap_or("")) }
+                                td.muted { (e.remote_addr.as_deref().unwrap_or("")) }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+            nav.pager {
+                @if page > 0 { a href={ "/audit?page=" (page - 1) } { "← Newer" } }
+                @if more { a href={ "/audit?page=" (page + 1) } { "Older →" } }
+            }
+        },
+    )
+}
+
+pub fn users_page(cu: &CurrentUser, section: Markup) -> Markup {
+    layout(
+        "Users",
+        Some(cu),
+        "users",
+        html! {
+            div.toolbar { h1 { "Users" } }
+            div id="users" { (section) }
+        },
+    )
+}
+
+fn role_options(selected: Role) -> Markup {
+    html! {
+        @for r in Role::ALL {
+            option value=(r) selected[r == selected] { (r) }
+        }
+    }
+}
+
+pub fn users_section(me: &User, users: &[User], f: Option<&Flash>) -> Markup {
+    html! {
+        (flash(f))
+        form.card.inline hx-post="/users" hx-target="#users" {
+            h2 { "Add user" }
+            input name="username" placeholder="username" required autocomplete="off";
+            input name="password" type="password" placeholder="initial password" required autocomplete="new-password";
+            select name="role" { (role_options(Role::Viewer)) }
+            button.primary type="submit" { "Create" }
+        }
+        div.scroll {
+        table.users {
+            thead { tr { th { "Username" } th { "Role" } th { "Status" } th { "Created" } th { "Reset password" } } }
+            tbody {
+                @for u in users {
+                    @let is_me = u.id == me.id;
+                    tr.disabled[u.disabled] {
+                        td { (u.username) @if is_me { span.muted { " (you)" } } }
+                        td {
+                            select name="role" hx-post={ "/users/" (u.id) "/role" } hx-trigger="change"
+                                hx-target="#users" disabled[is_me] { (role_options(u.role)) }
+                        }
+                        td {
+                            @if u.disabled { span.badge.inactive { "disabled" } } @else { span.badge.active { "enabled" } }
+                            @if !is_me {
+                                @let vals = serde_json::json!({ "disabled": !u.disabled }).to_string();
+                                button.small hx-post={ "/users/" (u.id) "/disabled" } hx-vals=(vals) hx-target="#users" {
+                                    @if u.disabled { "Enable" } @else { "Disable" }
+                                }
+                            }
+                        }
+                        td.nowrap { (fmt_ts(u.created_at)) }
+                        td {
+                            form.inline hx-post={ "/users/" (u.id) "/password" } hx-target="#users" {
+                                input name="password" type="password" placeholder="new password" required autocomplete="new-password";
+                                button.small type="submit" { "Set" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
