@@ -38,6 +38,8 @@ pub struct App {
     pub snapd: Arc<dyn SnapdApi>,
     pub audit: AuditLog,
     pub settings: Settings,
+    /// When this process started (Unix seconds), for the About page's uptime.
+    pub started_at: i64,
 }
 
 pub type AppState = Arc<App>;
@@ -57,6 +59,8 @@ pub fn router(state: AppState) -> Router {
             "/users",
             get(handlers::users_page).post(handlers::create_user),
         )
+        .route("/about", get(handlers::about_page))
+        .route("/about/health", get(handlers::about_health))
         .route("/users/:id/role", post(handlers::set_role))
         .route("/users/:id/disabled", post(handlers::set_disabled))
         .route("/users/:id/password", post(handlers::set_password))

@@ -15,7 +15,7 @@ use snap_management::web::{self, App, Settings};
 use snap_management::{db, users};
 
 #[derive(Parser)]
-#[command(version, about = "Web UI for managing snaps via snapd")]
+#[command(version = snap_management::build_info::VERSION, about = "Web UI for managing snaps via snapd")]
 struct Cli {
     /// SQLite database file.
     #[arg(
@@ -181,12 +181,17 @@ async fn serve(args: ServeArgs, pool: sqlx::SqlitePool, audit: AuditLog) -> anyh
             session_ttl_secs: args.session_hours * 3600,
             trust_proxy: args.trust_proxy,
         },
+        started_at: snap_management::db::now(),
     });
 
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
         .with_context(|| format!("binding {}", args.bind))?;
-    tracing::info!("listening on http://{}", args.bind);
+    tracing::info!(
+        "snap-management {} listening on http://{}",
+        snap_management::build_info::VERSION,
+        args.bind
+    );
     axum::serve(
         listener,
         web::router(state).into_make_service_with_connect_info::<SocketAddr>(),

@@ -107,6 +107,11 @@ impl AuditLog {
         Self { pool, syslog }
     }
 
+    /// Whether audit events are also going to syslog.
+    pub fn syslog_enabled(&self) -> bool {
+        self.syslog.is_some()
+    }
+
     /// Record an event. A database failure is returned so the caller can
     /// surface it; syslog failures are logged but never block the action.
     pub async fn record(&self, ev: Event<'_>) -> sqlx::Result<()> {

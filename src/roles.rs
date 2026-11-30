@@ -13,7 +13,7 @@ pub enum Role {
     Viewer,
     /// Viewer + start/stop services + refresh snaps.
     Operator,
-    /// Operator + remove snaps + user management.
+    /// Operator + remove snaps + user management + the About page.
     Admin,
 }
 
@@ -25,6 +25,8 @@ pub enum Permission {
     RefreshSnaps,
     RemoveSnaps,
     ManageUsers,
+    /// See the About page: deployed version and application health.
+    ViewSystem,
 }
 
 impl Role {
@@ -87,6 +89,8 @@ mod tests {
         assert!(Role::Operator.has(Permission::RefreshSnaps));
         assert!(!Role::Operator.has(Permission::RemoveSnaps));
         assert!(!Role::Operator.has(Permission::ManageUsers));
+        assert!(!Role::Operator.has(Permission::ViewSystem));
+        assert!(!Role::Viewer.has(Permission::ViewSystem));
     }
 
     #[test]
@@ -98,6 +102,7 @@ mod tests {
             Permission::RefreshSnaps,
             Permission::RemoveSnaps,
             Permission::ManageUsers,
+            Permission::ViewSystem,
         ] {
             assert!(Role::Admin.has(p));
         }

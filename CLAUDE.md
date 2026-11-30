@@ -49,6 +49,7 @@ cargo check
 - `src/users.rs`: user CRUD, last-admin protection. `src/audit.rs`: DB + syslog audit log.
 - `src/web/`: router, `CurrentUser` extractor (auth + CSRF), handlers, maud views; `tests.rs` uses a fake `SnapdApi`.
 - `static/`: vendored htmx, CSS, and a small JS for error banners (embedded via `include_bytes!`).
+- `build.rs` + `src/build_info.rs`: per-build version stamp. `src/health.rs`: checks for the admin About page.
 - `migrations/`: sqlx migrations, run automatically on startup.
 
 Every new user-facing action must call `CurrentUser::require` and record an `audit::Event`.

@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 
 use maud::{html, Markup, DOCTYPE};
 
-use super::CurrentUser;
+use super::{CurrentUser, Settings};
 use crate::audit::Entry;
+use crate::build_info;
+use crate::health::{Check, Report};
 use crate::roles::{Permission, Role};
 use crate::snapd::{Service, Snap};
 use crate::users::User;
@@ -59,6 +61,9 @@ pub fn layout(title: &str, cu: Option<&CurrentUser>, active: &str, body: Markup)
                             }
                             @if cu.can(Permission::ManageUsers) {
                                 a.active[active == "users"] href="/users" { "Users" }
+                            }
+                            @if cu.can(Permission::ViewSystem) {
+                                a.active[active == "about"] href="/about" { "About" }
                             }
                         }
                         span.who {
@@ -327,6 +332,121 @@ pub fn users_section(me: &User, users: &[User], f: Option<&Flash>) -> Markup {
                 }
             }
         }
+        }
+    }
+}
+
+fn fmt_duration(secs: i64) -> String {
+    let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s}s"),
+        (0, 0, _) => format!("{m}m {s}s"),
+        (0, _, _) => format!("{h}h {m}m"),
+        _ => format!("{d}d {h}h"),
+    }
+}
+
+fn status_badge<T>(c: &Check<T>) -> Markup {
+    html! {
+        @if c.ok() { span.badge.success { "healthy" } } @else { span.badge.failure { "unavailable" } }
+        span.muted { " " (format!("{} ms", c.latency.as_millis())) }
+    }
+}
+
+pub fn about_page(cu: &CurrentUser, settings: &Settings, health: Markup) -> Markup {
+    let commit = if build_info::GIT_COMMIT.is_empty() {
+        "unknown".to_owned()
+    } else if build_info::GIT_DIRTY {
+        format!("{} (uncommitted changes)", build_info::GIT_COMMIT)
+    } else {
+        build_info::GIT_COMMIT.to_owned()
+    };
+    html! {
+        (layout("About", Some(cu), "about", html! {
+            div.toolbar { h1 { "About" } }
+            section.card {
+                h2 { "Deployed version" }
+                p.version { code { (build_info::VERSION) } }
+                dl.kv {
+                    dt { "Release" } dd { (build_info::PKG_VERSION) }
+                    dt { "Built" } dd { (fmt_ts(build_info::build_time())) }
+                    dt { "Commit" } dd { code { (commit) } }
+                    dt { "Profile" } dd { (build_info::PROFILE) }
+                    dt { "Target" } dd { (build_info::TARGET) }
+                    dt { "Compiler" } dd { (build_info::RUSTC) }
+                }
+            }
+            section.card {
+                div.toolbar {
+                    h2 { "Health" }
+                    span id="health-busy" class="htmx-indicator" { "Checking…" }
+                    button.small hx-get="/about/health" hx-target="#health" hx-indicator="#health-busy" { "Recheck" }
+                }
+                div id="health" { (health) }
+            }
+            section.card {
+                h2 { "Configuration" }
+                dl.kv {
+                    dt { "Secure cookie" } dd { (if settings.cookie_secure { "on" } else { "off" }) }
+                    dt { "Trust proxy headers" } dd { (if settings.trust_proxy { "on" } else { "off" }) }
+                    dt { "Session lifetime" } dd { (fmt_duration(settings.session_ttl_secs)) }
+                }
+            }
+        }))
+    }
+}
+
+pub fn health_section(r: &Report) -> Markup {
+    html! {
+        p {
+            @if r.healthy() {
+                span.badge.success { "All systems healthy" }
+            } @else {
+                span.badge.failure { "Degraded" }
+            }
+            span.muted { " checked " (fmt_ts(r.checked_at)) }
+        }
+        dl.kv {
+            dt { "Application" }
+            dd {
+                span.badge.success { "running" }
+                " up " (fmt_duration(r.uptime_secs()))
+                span.muted { " · since " (fmt_ts(r.started_at)) " · pid " (r.pid) }
+            }
+
+            dt { "Database" }
+            dd {
+                (status_badge(&r.database))
+                @match &r.database.result {
+                    Ok(db) => div.muted {
+                        "schema v" (db.schema_version.map_or("?".into(), |v| v.to_string()))
+                        " · " (db.users) " users · " (db.active_sessions) " active sessions · "
+                        (db.audit_events) " audit events"
+                    },
+                    Err(e) => div.detail { (e) },
+                }
+            }
+
+            dt { "snapd" }
+            dd {
+                (status_badge(&r.snapd))
+                @match &r.snapd.result {
+                    Ok(info) => div.muted {
+                        "snapd " (info.version)
+                        @if !info.os_release.id.is_empty() {
+                            " · " (info.os_release.id) " " (info.os_release.version_id)
+                        }
+                        @if !info.kernel_version.is_empty() { " · kernel " (info.kernel_version) }
+                    },
+                    Err(e) => div.detail { (e) },
+                }
+            }
+
+            dt { "Audit syslog" }
+            dd {
+                @if r.syslog { span.badge.success { "connected" } }
+                @else { span.badge.denied { "off" } span.muted { " (audit goes to the database only)" } }
+            }
         }
     }
 }

@@ -80,6 +80,29 @@ impl ServiceAction {
     }
 }
 
+/// `GET /v2/system-info`: snapd's own version and the host OS.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct SystemInfo {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub series: String,
+    #[serde(default)]
+    pub kernel_version: String,
+    #[serde(default)]
+    pub os_release: OsRelease,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct OsRelease {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub version_id: String,
+}
+
 /// Actions on a whole snap (`POST /v2/snaps/{name}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +125,7 @@ impl SnapAction {
 #[async_trait]
 pub trait SnapdApi: Send + Sync {
     async fn list_snaps(&self) -> Result<Vec<Snap>, SnapdError>;
+    async fn system_info(&self) -> Result<SystemInfo, SnapdError>;
     async fn list_services(&self) -> Result<Vec<Service>, SnapdError>;
     /// Run a service action and wait for snapd to finish it.
     /// `names` are snap names (all services of the snap) or `snap.app`.
@@ -202,6 +226,12 @@ impl SnapdClient {
 impl SnapdApi for SnapdClient {
     async fn list_snaps(&self) -> Result<Vec<Snap>, SnapdError> {
         self.request(Method::GET, "/v2/snaps", None)
+            .await?
+            .into_sync()
+    }
+
+    async fn system_info(&self) -> Result<SystemInfo, SnapdError> {
+        self.request(Method::GET, "/v2/system-info", None)
             .await?
             .into_sync()
     }
@@ -334,6 +364,14 @@ mod tests {
         let svcs: Vec<Service> = parse_envelope(raw).unwrap().into_sync().unwrap();
         assert_eq!(svcs[0].qualified_name(), "lxd.daemon");
         assert!(svcs[0].active);
+    }
+
+    #[test]
+    fn parses_system_info() {
+        let raw = br#"{"type":"sync","status-code":200,"result":{"series":"16","version":"2.63","kernel-version":"6.8.0-45-generic","os-release":{"id":"ubuntu","version-id":"24.04"},"on-classic":true}}"#;
+        let info: SystemInfo = parse_envelope(raw).unwrap().into_sync().unwrap();
+        assert_eq!(info.version, "2.63");
+        assert_eq!(info.os_release.version_id, "24.04");
     }
 
     #[test]

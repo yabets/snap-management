@@ -536,6 +536,50 @@ pub async fn set_password(
     users_section(&st, &cu.user, Some(flash)).await
 }
 
+// ---------------------------------------------------------------- about
+
+async fn render_health(st: &App) -> Markup {
+    let report = crate::health::check(
+        &st.pool,
+        st.snapd.as_ref(),
+        st.started_at,
+        st.audit.syslog_enabled(),
+    )
+    .await;
+    if !report.healthy() {
+        tracing::warn!(
+            "health check failed: database={:?} snapd={:?}",
+            report.database.result.as_ref().err(),
+            report.snapd.result.as_ref().err()
+        );
+    }
+    views::health_section(&report)
+}
+
+pub async fn about_page(State(st): State<AppState>, cu: CurrentUser) -> Result<Response, AppError> {
+    if let Err(r) = cu
+        .require(&st, Permission::ViewSystem, "about.view", None)
+        .await
+    {
+        return Ok(r);
+    }
+    let health = render_health(&st).await;
+    Ok(views::about_page(&cu, &st.settings, health).into_response())
+}
+
+pub async fn about_health(
+    State(st): State<AppState>,
+    cu: CurrentUser,
+) -> Result<Response, AppError> {
+    if let Err(r) = cu
+        .require(&st, Permission::ViewSystem, "about.view", None)
+        .await
+    {
+        return Ok(r);
+    }
+    Ok(render_health(&st).await.into_response())
+}
+
 // ---------------------------------------------------------------- static
 
 pub async fn static_file(Path(file): Path<String>) -> Response {

@@ -12,7 +12,7 @@ use tower::ServiceExt;
 use super::{router, App, Settings, CSRF_HEADER, SESSION_COOKIE};
 use crate::audit::AuditLog;
 use crate::roles::Role;
-use crate::snapd::{Service, ServiceAction, Snap, SnapAction, SnapdApi, SnapdError};
+use crate::snapd::{Service, ServiceAction, Snap, SnapAction, SnapdApi, SnapdError, SystemInfo};
 use crate::{db, users};
 
 #[derive(Default)]
@@ -35,6 +35,17 @@ impl SnapdApi for FakeSnapd {
             status: "active".into(),
             tracking_channel: Some("5.21/stable".into()),
         }])
+    }
+
+    async fn system_info(&self) -> Result<SystemInfo, SnapdError> {
+        if self.fail {
+            return Err(SnapdError::Connect("snapd is down".into()));
+        }
+        Ok(SystemInfo {
+            version: "2.63".into(),
+            series: "16".into(),
+            ..Default::default()
+        })
     }
 
     async fn list_services(&self) -> Result<Vec<Service>, SnapdError> {
@@ -112,6 +123,7 @@ async fn harness_with(fake: FakeSnapd) -> Harness {
             session_ttl_secs: 3600,
             trust_proxy: false,
         },
+        started_at: db::now() - 3700,
     });
     Harness {
         app: router(state.clone()),
@@ -645,4 +657,69 @@ async fn logout_ends_session() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let actions: Vec<_> = audit_rows(&h).await.into_iter().map(|r| r.1).collect();
     assert_eq!(actions, vec!["auth.logout", "auth.login"]);
+}
+
+async fn get(h: &Harness, path: &str, cookie: &str) -> axum::response::Response {
+    h.app
+        .clone()
+        .oneshot(
+            Request::get(path)
+                .header(header::COOKIE, cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn about_page_shows_version_and_health_to_admins() {
+    let h = harness(false).await;
+    let (cookie, _) = login(&h, "admin").await;
+    let resp = get(&h, "/about", &cookie).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_string(resp).await;
+    assert!(html.contains(crate::build_info::VERSION));
+    assert!(html.contains("All systems healthy"));
+    assert!(html.contains("snapd 2.63"));
+    assert!(html.contains("3 users"));
+    assert!(html.contains("up 1h 1m"));
+
+    let resp = get(&h, "/about/health", &cookie).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("All systems healthy"));
+}
+
+#[tokio::test]
+async fn about_page_reports_snapd_outage() {
+    let h = harness(true).await;
+    let (cookie, _) = login(&h, "admin").await;
+    let html = body_string(get(&h, "/about", &cookie).await).await;
+    assert!(html.contains("Degraded"));
+    assert!(html.contains("snapd is down"));
+}
+
+#[tokio::test]
+async fn about_page_is_admin_only_and_denials_are_audited() {
+    let h = harness(false).await;
+    for user in ["op", "viewer"] {
+        let (cookie, _) = login(&h, user).await;
+        let nav = body_string(get(&h, "/snaps", &cookie).await).await;
+        assert!(!nav.contains("href=\"/about\""), "{user} sees About link");
+        for path in ["/about", "/about/health"] {
+            let resp = get(&h, path, &cookie).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{user} {path}");
+            assert!(!body_string(resp).await.contains(crate::build_info::VERSION));
+        }
+    }
+    let denied = audit_rows(&h)
+        .await
+        .into_iter()
+        .filter(|r| r.1 == "about.view" && r.2 == "denied")
+        .count();
+    assert_eq!(denied, 4);
+
+    let (cookie, _) = login(&h, "admin").await;
+    let nav = body_string(get(&h, "/snaps", &cookie).await).await;
+    assert!(nav.contains("href=\"/about\""));
 }

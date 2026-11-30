@@ -11,11 +11,13 @@ action to an audit log, both in the database (shown in the UI) and in syslog.
 - Refresh a snap to the latest revision on its tracking channel
 - Remove a snap (snapd keeps an automatic snapshot of its data)
 - Roles:
-  | Role       | View snaps & audit log | Start / stop | Refresh | Remove | Manage users |
-  |------------|:---:|:---:|:---:|:---:|:---:|
-  | `viewer`   | ✓ |   |   |   |   |
-  | `operator` | ✓ | ✓ | ✓ |   |   |
-  | `admin`    | ✓ | ✓ | ✓ | ✓ | ✓ |
+  | Role       | View snaps & audit log | Start / stop | Refresh | Remove | Manage users | About page |
+  |------------|:---:|:---:|:---:|:---:|:---:|:---:|
+  | `viewer`   | ✓ |   |   |   |   |   |
+  | `operator` | ✓ | ✓ | ✓ |   |   |   |
+  | `admin`    | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+- About page (`/about`, admins only): the deployed version and build details,
+  plus live health checks for the database, snapd and syslog
 - Audit log of logins (successful and failed), logouts, start/stop, refresh and
   remove (success, failure, permission denied), and user changes. Syslog lines look like:
   `snap-management[123]: audit user="alice" action="service.stop" outcome=success target="lxd.daemon" remote="10.0.0.5"`
@@ -25,6 +27,12 @@ action to an audit log, both in the database (shown in the UI) and in syslog.
 ```bash
 cargo build --release
 ```
+
+Every build is stamped with a new version,
+`<Cargo.toml version>+<UTC build time>.g<git commit>`, with `.dirty` added when
+tracked files had uncommitted changes. For example: `0.1.0+20261130.142501.g19029ed`.
+Set `SNAPMGMT_BUILD_ID` to use something else (such as a CI build number) in place of the build time.
+Check a binary with `snap-management --version`. The version is also logged at startup.
 
 ## First run
 
@@ -56,6 +64,8 @@ Every flag can also be set with an environment variable:
 ## Deploying
 
 1. `sudo install -m755 target/release/snap-management /usr/local/bin/`
+   To upgrade, run the same `install` and then `sudo systemctl restart snap-management`.
+   Confirm the new version with `snap-management --version` or on the About page.
 2. `sudo cp deploy/snap-management.service /etc/systemd/system/ && sudo systemctl enable --now snap-management`
 3. Put an HTTPS reverse proxy (nginx, Caddy) in front, then enable
    `SNAPMGMT_COOKIE_SECURE` and `SNAPMGMT_TRUST_PROXY` in the unit.

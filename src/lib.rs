@@ -1,6 +1,8 @@
 pub mod audit;
 pub mod auth;
+pub mod build_info;
 pub mod db;
+pub mod health;
 pub mod roles;
 pub mod snapd;
 pub mod users;

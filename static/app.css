@@ -76,3 +76,14 @@ ul.services li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem
 /* htmx indicator (htmx's injected styles are disabled for the CSP) */
 .htmx-indicator { opacity: 0; transition: opacity .2s; color: var(--muted); }
 .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
+
+/* About page */
+section.card h2 { margin-bottom: .6rem; }
+section.card .toolbar { margin-bottom: .4rem; }
+section.card .toolbar h2 { flex: 1; margin-bottom: 0; }
+p.version { font-size: 1.15rem; margin: 0 0 .8rem; word-break: break-all; }
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1.25rem; margin: 0; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; word-break: break-word; }
+dl.kv .detail { color: var(--err-fg); }
+@media (max-width: 560px) { dl.kv { grid-template-columns: 1fr; } dl.kv dd { margin-bottom: .4rem; } }
