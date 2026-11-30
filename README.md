@@ -4,18 +4,20 @@ A web UI for managing snaps on an Ubuntu server. It talks to snapd over
 `/run/snapd.socket`, uses local accounts with roles, and writes every user
 action to an audit log, both in the database (shown in the UI) and in syslog.
 
-## Features (v1)
+## Features
 
 - Browse installed snaps and their services
 - Start and stop services, either one service or all of a snap's services
+- Refresh a snap to the latest revision on its tracking channel
+- Remove a snap (snapd keeps an automatic snapshot of its data)
 - Roles:
-  | Role       | View snaps & audit log | Start / stop | Manage users |
-  |------------|:---:|:---:|:---:|
-  | `viewer`   | ✓ |   |   |
-  | `operator` | ✓ | ✓ |   |
-  | `admin`    | ✓ | ✓ | ✓ |
-- Audit log of logins (successful and failed), logouts, start/stop (success,
-  failure, permission denied), and user changes. Syslog lines look like:
+  | Role       | View snaps & audit log | Start / stop | Refresh | Remove | Manage users |
+  |------------|:---:|:---:|:---:|:---:|:---:|
+  | `viewer`   | ✓ |   |   |   |   |
+  | `operator` | ✓ | ✓ | ✓ |   |   |
+  | `admin`    | ✓ | ✓ | ✓ | ✓ | ✓ |
+- Audit log of logins (successful and failed), logouts, start/stop, refresh and
+  remove (success, failure, permission denied), and user changes. Syslog lines look like:
   `snap-management[123]: audit user="alice" action="service.stop" outcome=success target="lxd.daemon" remote="10.0.0.5"`
 
 ## Build
@@ -58,7 +60,11 @@ Every flag can also be set with an environment variable:
 3. Put an HTTPS reverse proxy (nginx, Caddy) in front, then enable
    `SNAPMGMT_COOKIE_SECURE` and `SNAPMGMT_TRUST_PROXY` in the unit.
 
-The service runs as root because snapd only accepts start/stop requests from uid 0.
+The service runs as root because snapd only accepts start/stop/refresh/remove requests from uid 0.
+
+Refreshes download from the store and can take minutes; the request waits for
+snapd to finish (up to 10 minutes). If you use a reverse proxy, raise its read
+timeout accordingly (e.g. nginx `proxy_read_timeout 600s;`).
 It listens on localhost by default.
 
 ## Security notes
@@ -78,7 +84,7 @@ Identity is separate from sessions. `users` holds identity and role, and
 resolves the user and calls `auth::sessions::create(.., "oauth:<provider>", ..)`.
 The middleware, roles, and audit code don't change.
 
-## Adding commands (install / remove / refresh)
+## Adding commands (e.g. install)
 
 1. Add a method to the `SnapdApi` trait (`src/snapd.rs`).
 2. Add a `Permission` variant and grant it in `Role::has` (`src/roles.rs`).

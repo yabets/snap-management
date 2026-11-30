@@ -12,13 +12,16 @@ use tower::ServiceExt;
 use super::{router, App, Settings, CSRF_HEADER, SESSION_COOKIE};
 use crate::audit::AuditLog;
 use crate::roles::Role;
-use crate::snapd::{Service, ServiceAction, Snap, SnapdApi, SnapdError};
+use crate::snapd::{Service, ServiceAction, Snap, SnapAction, SnapdApi, SnapdError};
 use crate::{db, users};
 
 #[derive(Default)]
 struct FakeSnapd {
     calls: Mutex<Vec<(ServiceAction, Vec<String>)>>,
+    snap_calls: Mutex<Vec<(SnapAction, String)>>,
     fail: bool,
+    /// Refreshes report "no updates available".
+    up_to_date: bool,
 }
 
 #[async_trait]
@@ -56,6 +59,22 @@ impl SnapdApi for FakeSnapd {
             Ok(())
         }
     }
+
+    async fn snap_action(&self, action: SnapAction, name: &str) -> Result<(), SnapdError> {
+        self.snap_calls
+            .lock()
+            .unwrap()
+            .push((action, name.to_string()));
+        if self.fail {
+            Err(SnapdError::Api("boom".into()))
+        } else if self.up_to_date && action == SnapAction::Refresh {
+            Err(SnapdError::NoUpdateAvailable(format!(
+                "snap {name:?} has no updates available"
+            )))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 struct Harness {
@@ -65,6 +84,14 @@ struct Harness {
 }
 
 async fn harness(fail: bool) -> Harness {
+    harness_with(FakeSnapd {
+        fail,
+        ..Default::default()
+    })
+    .await
+}
+
+async fn harness_with(fake: FakeSnapd) -> Harness {
     let pool = db::connect_memory().await.unwrap();
     for (name, role) in [
         ("admin", Role::Admin),
@@ -75,10 +102,7 @@ async fn harness(fail: bool) -> Harness {
             .await
             .unwrap();
     }
-    let snapd = Arc::new(FakeSnapd {
-        fail,
-        ..Default::default()
-    });
+    let snapd = Arc::new(fake);
     let state = Arc::new(App {
         audit: AuditLog::new(pool.clone(), false),
         pool,
@@ -242,6 +266,158 @@ async fn snaps_page_lists_snaps() {
     assert!(html.contains("daemon"));
     // Viewers get no control buttons.
     assert!(!html.contains("/services/stop"));
+    assert!(!html.contains("/snaps/refresh"));
+    assert!(!html.contains("/snaps/remove"));
+}
+
+async fn snaps_html(h: &Harness, user: &str) -> String {
+    let (cookie, _) = login(h, user).await;
+    let resp = h
+        .app
+        .clone()
+        .oneshot(
+            Request::get("/snaps/table")
+                .header(header::COOKIE, &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    body_string(resp).await
+}
+
+#[tokio::test]
+async fn snap_buttons_follow_permissions() {
+    let h = harness(false).await;
+    let op = snaps_html(&h, "op").await;
+    assert!(op.contains("/snaps/refresh"));
+    assert!(!op.contains("/snaps/remove"));
+    let admin = snaps_html(&h, "admin").await;
+    assert!(admin.contains("/snaps/refresh"));
+    assert!(admin.contains("/snaps/remove"));
+}
+
+#[tokio::test]
+async fn operator_can_refresh_snap_and_it_is_audited() {
+    let h = harness(false).await;
+    let (cookie, csrf) = login(&h, "op").await;
+    let resp = h
+        .app
+        .clone()
+        .oneshot(post("/snaps/refresh", &cookie, Some(&csrf), "name=lxd"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_string(resp).await.contains("Refreshed lxd"));
+    assert_eq!(
+        h.snapd.snap_calls.lock().unwrap().as_slice(),
+        &[(SnapAction::Refresh, "lxd".to_string())]
+    );
+    assert_eq!(
+        audit_rows(&h).await[0],
+        ("op".into(), "snap.refresh".into(), "success".into())
+    );
+}
+
+#[tokio::test]
+async fn refresh_without_update_is_not_a_failure() {
+    let h = harness_with(FakeSnapd {
+        up_to_date: true,
+        ..Default::default()
+    })
+    .await;
+    let (cookie, csrf) = login(&h, "op").await;
+    let resp = h
+        .app
+        .clone()
+        .oneshot(post("/snaps/refresh", &cookie, Some(&csrf), "name=lxd"))
+        .await
+        .unwrap();
+    let html = body_string(resp).await;
+    assert!(html.contains("lxd is already up to date"));
+    assert!(html.contains("flash ok"));
+    let (entries, _) = h.state.audit.page(1, 0).await.unwrap();
+    assert_eq!(entries[0].outcome, "success");
+    assert_eq!(entries[0].detail.as_deref(), Some("already up to date"));
+}
+
+#[tokio::test]
+async fn operator_cannot_remove_but_admin_can() {
+    let h = harness(false).await;
+    let (cookie, csrf) = login(&h, "op").await;
+    let resp = h
+        .app
+        .clone()
+        .oneshot(post("/snaps/remove", &cookie, Some(&csrf), "name=lxd"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(h.snapd.snap_calls.lock().unwrap().is_empty());
+    assert_eq!(
+        audit_rows(&h).await[0],
+        ("op".into(), "snap.remove".into(), "denied".into())
+    );
+
+    let (cookie, csrf) = login(&h, "admin").await;
+    let resp = h
+        .app
+        .clone()
+        .oneshot(post("/snaps/remove", &cookie, Some(&csrf), "name=lxd"))
+        .await
+        .unwrap();
+    assert!(body_string(resp).await.contains("Removed lxd"));
+    assert_eq!(
+        h.snapd.snap_calls.lock().unwrap().as_slice(),
+        &[(SnapAction::Remove, "lxd".to_string())]
+    );
+    assert_eq!(
+        audit_rows(&h).await[0],
+        ("admin".into(), "snap.remove".into(), "success".into())
+    );
+}
+
+#[tokio::test]
+async fn snap_action_failure_is_audited_as_failure() {
+    let h = harness(true).await;
+    let (cookie, csrf) = login(&h, "admin").await;
+    let resp = h
+        .app
+        .clone()
+        .oneshot(post("/snaps/remove", &cookie, Some(&csrf), "name=lxd"))
+        .await
+        .unwrap();
+    assert!(body_string(resp).await.contains("Could not remove lxd"));
+    let (entries, _) = h.state.audit.page(1, 0).await.unwrap();
+    assert_eq!(entries[0].action, "snap.remove");
+    assert_eq!(entries[0].outcome, "failure");
+}
+
+#[tokio::test]
+async fn unknown_or_invalid_snap_is_rejected() {
+    let h = harness(false).await;
+    let (cookie, csrf) = login(&h, "admin").await;
+    for (path, name, status) in [
+        ("/snaps/remove", "other", StatusCode::NOT_FOUND),
+        ("/snaps/refresh", "../etc", StatusCode::BAD_REQUEST),
+        ("/snaps/refresh", "lxd.daemon", StatusCode::BAD_REQUEST),
+    ] {
+        let resp = h
+            .app
+            .clone()
+            .oneshot(post(path, &cookie, Some(&csrf), &format!("name={name}")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), status, "{path} {name}");
+    }
+    // Unknown actions don't reach snapd either.
+    let resp = h
+        .app
+        .clone()
+        .oneshot(post("/snaps/install", &cookie, Some(&csrf), "name=lxd"))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error());
+    assert!(h.snapd.snap_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -328,8 +504,21 @@ async fn csrf_token_is_required() {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let resp = h
+            .app
+            .clone()
+            .oneshot(post(
+                "/snaps/refresh",
+                &cookie,
+                token.as_deref(),
+                "name=lxd",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
     assert!(h.snapd.calls.lock().unwrap().is_empty());
+    assert!(h.snapd.snap_calls.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

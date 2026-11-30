@@ -7,12 +7,12 @@ use axum_extra::extract::CookieJar;
 use maud::Markup;
 use serde::Deserialize;
 
-use super::views::{self, Flash};
+use super::views::{self, Flash, SnapPerms};
 use super::{App, AppError, AppState, ClientAddr, CurrentUser, SESSION_COOKIE};
 use crate::audit::{Actor, Event, Outcome};
 use crate::auth::{local, sessions};
 use crate::roles::{Permission, Role};
-use crate::snapd::{is_valid_app_name, is_valid_snap_name, ServiceAction};
+use crate::snapd::{is_valid_app_name, is_valid_snap_name, ServiceAction, SnapAction, SnapdError};
 use crate::users::{self, User, UserError};
 
 // ---------------------------------------------------------------- auth
@@ -106,9 +106,10 @@ pub async fn logout(
 
 async fn render_snaps(st: &App, cu: &CurrentUser, f: Option<Flash>) -> Markup {
     let (snaps, services) = tokio::join!(st.snapd.list_snaps(), st.snapd.list_services());
-    let can_control = cu.can(Permission::ControlServices);
     match (snaps, services) {
-        (Ok(snaps), Ok(services)) => views::snaps_table(&snaps, &services, can_control, f.as_ref()),
+        (Ok(snaps), Ok(services)) => {
+            views::snaps_table(&snaps, &services, SnapPerms::of(cu), f.as_ref())
+        }
         (Err(e), _) | (_, Err(e)) => {
             tracing::error!("querying snapd: {e}");
             let msg = match f {
@@ -117,7 +118,7 @@ async fn render_snaps(st: &App, cu: &CurrentUser, f: Option<Flash>) -> Markup {
                 }
                 None => e.to_string(),
             };
-            views::snaps_table(&[], &[], false, Some(&Flash::Err(msg)))
+            views::snaps_table(&[], &[], SnapPerms::default(), Some(&Flash::Err(msg)))
         }
     }
 }
@@ -219,6 +220,69 @@ pub async fn service_action(
             ServiceAction::Start => format!("Started {}.", f.name),
             ServiceAction::Stop => format!("Stopped {}.", f.name),
         }),
+        Err(e) => Flash::Err(format!("Could not {} {}: {e}", action.as_str(), f.name)),
+    };
+    Ok(render_snaps(&st, &cu, Some(flash)).await.into_response())
+}
+
+pub async fn snap_action(
+    State(st): State<AppState>,
+    cu: CurrentUser,
+    Path(action): Path<SnapAction>,
+    Form(f): Form<NameForm>,
+) -> Result<Response, AppError> {
+    let audit_action = format!("snap.{}", action.as_str());
+    let perm = match action {
+        SnapAction::Refresh => Permission::RefreshSnaps,
+        SnapAction::Remove => Permission::RemoveSnaps,
+    };
+    if let Err(r) = cu.require(&st, perm, &audit_action, Some(&f.name)).await {
+        return Ok(r);
+    }
+    if !is_valid_snap_name(&f.name) {
+        return Ok((StatusCode::BAD_REQUEST, "Invalid snap name.").into_response());
+    }
+
+    // Only act on snaps that are actually installed.
+    let known = match st.snapd.list_snaps().await {
+        Ok(snaps) => snaps.iter().any(|s| s.name == f.name),
+        Err(e) => {
+            let msg = format!("Could not query snapd: {e}");
+            return Ok(render_snaps(&st, &cu, Some(Flash::Err(msg)))
+                .await
+                .into_response());
+        }
+    };
+    if !known {
+        return Ok((StatusCode::NOT_FOUND, "No such snap installed.").into_response());
+    }
+
+    let result = st.snapd.snap_action(action, &f.name).await;
+    let (outcome, detail) = match &result {
+        Ok(()) => (Outcome::Success, None),
+        Err(SnapdError::NoUpdateAvailable(_)) => {
+            (Outcome::Success, Some("already up to date".into()))
+        }
+        Err(e) => (Outcome::Failure, Some(e.to_string())),
+    };
+    st.audit
+        .record(Event {
+            actor: &cu.actor(),
+            action: &audit_action,
+            target: Some(&f.name),
+            outcome,
+            detail: detail.as_deref(),
+        })
+        .await?;
+
+    let flash = match result {
+        Ok(()) => Flash::Ok(match action {
+            SnapAction::Refresh => format!("Refreshed {}.", f.name),
+            SnapAction::Remove => format!("Removed {}.", f.name),
+        }),
+        Err(SnapdError::NoUpdateAvailable(_)) => {
+            Flash::Ok(format!("{} is already up to date.", f.name))
+        }
         Err(e) => Flash::Err(format!("Could not {} {}: {e}", action.as_str(), f.name)),
     };
     Ok(render_snaps(&st, &cu, Some(flash)).await.into_response())

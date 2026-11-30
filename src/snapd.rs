@@ -22,8 +22,11 @@ pub enum SnapdError {
     Api(String),
     #[error("unexpected snapd response: {0}")]
     Protocol(String),
-    #[error("timed out waiting for snapd change {0}")]
+    #[error("timed out waiting for snapd change {0} (it may still complete)")]
     Timeout(String),
+    /// A refresh was requested but the snap is already at the latest revision.
+    #[error("{0}")]
+    NoUpdateAvailable(String),
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
@@ -77,6 +80,23 @@ impl ServiceAction {
     }
 }
 
+/// Actions on a whole snap (`POST /v2/snaps/{name}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SnapAction {
+    Remove,
+    Refresh,
+}
+
+impl SnapAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SnapAction::Remove => "remove",
+            SnapAction::Refresh => "refresh",
+        }
+    }
+}
+
 /// The operations the web layer needs. A trait so handlers can be tested
 /// against a fake without a running snapd.
 #[async_trait]
@@ -90,18 +110,23 @@ pub trait SnapdApi: Send + Sync {
         action: ServiceAction,
         names: &[String],
     ) -> Result<(), SnapdError>;
+    /// Remove or refresh one installed snap and wait for snapd to finish.
+    async fn snap_action(&self, action: SnapAction, name: &str) -> Result<(), SnapdError>;
 }
 
 pub struct SnapdClient {
     socket: PathBuf,
-    change_timeout: Duration,
+    service_timeout: Duration,
+    /// Refreshes download from the store, so they get much longer.
+    snap_timeout: Duration,
 }
 
 impl SnapdClient {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
-            change_timeout: Duration::from_secs(120),
+            service_timeout: Duration::from_secs(120),
+            snap_timeout: Duration::from_secs(600),
         }
     }
 
@@ -148,8 +173,8 @@ impl SnapdClient {
         parse_envelope(&bytes)
     }
 
-    async fn wait_for_change(&self, id: &str) -> Result<(), SnapdError> {
-        let deadline = tokio::time::Instant::now() + self.change_timeout;
+    async fn wait_for_change(&self, id: &str, timeout: Duration) -> Result<(), SnapdError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let env = self
                 .request(Method::GET, &format!("/v2/changes/{id}"), None)
@@ -195,7 +220,19 @@ impl SnapdApi for SnapdClient {
         let body = serde_json::json!({ "action": action, "names": names });
         let env = self.request(Method::POST, "/v2/apps", Some(body)).await?;
         let change = env.change_id()?;
-        self.wait_for_change(&change).await
+        self.wait_for_change(&change, self.service_timeout).await
+    }
+
+    async fn snap_action(&self, action: SnapAction, name: &str) -> Result<(), SnapdError> {
+        if !is_valid_snap_name(name) {
+            return Err(SnapdError::Api(format!("invalid snap name: {name:?}")));
+        }
+        let body = serde_json::json!({ "action": action });
+        let env = self
+            .request(Method::POST, &format!("/v2/snaps/{name}"), Some(body))
+            .await?;
+        let change = env.change_id()?;
+        self.wait_for_change(&change, self.snap_timeout).await
     }
 }
 
@@ -229,6 +266,10 @@ fn parse_envelope(bytes: &[u8]) -> Result<Envelope, SnapdError> {
             .and_then(Value::as_str)
             .unwrap_or("unknown error")
             .to_string();
+        let kind = env.result.get("kind").and_then(Value::as_str);
+        if kind == Some("snap-no-update-available") {
+            return Err(SnapdError::NoUpdateAvailable(msg));
+        }
         return Err(SnapdError::Api(msg));
     }
     Ok(env)
@@ -302,6 +343,21 @@ mod tests {
             Err(SnapdError::Api(m)) => assert!(m.contains("not found")),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn recognises_no_update_available() {
+        let raw = br#"{"type":"error","status-code":400,"result":{"message":"snap \"lxd\" has no updates available","kind":"snap-no-update-available"}}"#;
+        match parse_envelope(raw) {
+            Err(SnapdError::NoUpdateAvailable(m)) => assert!(m.contains("no updates")),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn snap_action_serialises_lowercase() {
+        let body = serde_json::json!({ "action": SnapAction::Refresh });
+        assert_eq!(body.to_string(), r#"{"action":"refresh"}"#);
     }
 
     #[test]

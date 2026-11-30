@@ -50,6 +50,7 @@ pub fn router(state: AppState) -> Router {
         .route("/logout", post(handlers::logout))
         .route("/snaps", get(handlers::snaps_page))
         .route("/snaps/table", get(handlers::snaps_table))
+        .route("/snaps/:action", post(handlers::snap_action))
         .route("/services/:action", post(handlers::service_action))
         .route("/audit", get(handlers::audit_page))
         .route(

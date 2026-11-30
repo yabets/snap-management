@@ -101,19 +101,39 @@ pub fn snaps_page(cu: &CurrentUser, table: Markup) -> Markup {
             div.toolbar {
                 h1 { "Installed snaps" }
                 span id="snaps-busy" class="htmx-indicator" { "Working…" }
-                button hx-get="/snaps/table" hx-target="#snaps" hx-indicator="#snaps-busy" { "Refresh" }
+                button hx-get="/snaps/table" hx-target="#snaps" hx-indicator="#snaps-busy" { "Reload" }
             }
             div id="snaps" { (table) }
         },
     )
 }
 
+/// What the current user may do from the snaps table.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnapPerms {
+    pub control_services: bool,
+    pub refresh: bool,
+    pub remove: bool,
+}
+
+impl SnapPerms {
+    pub fn of(cu: &CurrentUser) -> Self {
+        Self {
+            control_services: cu.can(Permission::ControlServices),
+            refresh: cu.can(Permission::RefreshSnaps),
+            remove: cu.can(Permission::RemoveSnaps),
+        }
+    }
+}
+
 pub fn snaps_table(
     snaps: &[Snap],
     services: &[Service],
-    can_control: bool,
+    perms: SnapPerms,
     f: Option<&Flash>,
 ) -> Markup {
+    let can_control = perms.control_services;
+    let snap_actions = perms.refresh || perms.remove;
     let mut by_snap: BTreeMap<&str, Vec<&Service>> = BTreeMap::new();
     for s in services {
         by_snap.entry(s.snap.as_str()).or_default().push(s);
@@ -125,7 +145,7 @@ pub fn snaps_table(
         } @else {
             div.scroll {
             table.snaps {
-                thead { tr { th { "Name" } th { "Version" } th { "Rev" } th { "Channel" } th { "Services" } } }
+                thead { tr { th { "Name" } th { "Version" } th { "Rev" } th { "Channel" } th { "Services" } @if snap_actions { th { "Actions" } } } }
                 tbody {
                     @for snap in snaps {
                         @let svcs = by_snap.get(snap.name.as_str()).map(Vec::as_slice).unwrap_or(&[]);
@@ -159,10 +179,30 @@ pub fn snaps_table(
                                     }
                                 }
                             }
+                            @if snap_actions {
+                                td { (snap_buttons(&snap.name, perms)) }
+                            }
                         }
                     }
                 }
             }
+            }
+        }
+    }
+}
+
+fn snap_buttons(name: &str, perms: SnapPerms) -> Markup {
+    let vals = serde_json::json!({ "name": name }).to_string();
+    html! {
+        span.actions {
+            @if perms.refresh {
+                button.small hx-post="/snaps/refresh" hx-vals=(vals) hx-target="#snaps"
+                    hx-indicator="#snaps-busy" hx-disabled-elt="#snaps button" { "Refresh" }
+            }
+            @if perms.remove {
+                button.small.danger hx-post="/snaps/remove" hx-vals=(vals) hx-target="#snaps"
+                    hx-indicator="#snaps-busy" hx-disabled-elt="#snaps button"
+                    hx-confirm=(format!("Remove the {name} snap? Its data is kept in a snapshot.")) { "Remove" }
             }
         }
     }

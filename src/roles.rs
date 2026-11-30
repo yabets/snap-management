@@ -11,9 +11,9 @@ use std::str::FromStr;
 pub enum Role {
     /// Can see snaps, services and the audit log.
     Viewer,
-    /// Viewer + start/stop services.
+    /// Viewer + start/stop services + refresh snaps.
     Operator,
-    /// Operator + user management.
+    /// Operator + remove snaps + user management.
     Admin,
 }
 
@@ -22,6 +22,8 @@ pub enum Permission {
     ViewSnaps,
     ViewAudit,
     ControlServices,
+    RefreshSnaps,
+    RemoveSnaps,
     ManageUsers,
 }
 
@@ -40,7 +42,9 @@ impl Role {
         use Permission::*;
         match self {
             Role::Viewer => matches!(perm, ViewSnaps | ViewAudit),
-            Role::Operator => matches!(perm, ViewSnaps | ViewAudit | ControlServices),
+            Role::Operator => {
+                matches!(perm, ViewSnaps | ViewAudit | ControlServices | RefreshSnaps)
+            }
             Role::Admin => true,
         }
     }
@@ -73,11 +77,15 @@ mod tests {
         assert!(Role::Viewer.has(Permission::ViewSnaps));
         assert!(!Role::Viewer.has(Permission::ControlServices));
         assert!(!Role::Viewer.has(Permission::ManageUsers));
+        assert!(!Role::Viewer.has(Permission::RefreshSnaps));
+        assert!(!Role::Viewer.has(Permission::RemoveSnaps));
     }
 
     #[test]
     fn operator_can_control_but_not_manage_users() {
         assert!(Role::Operator.has(Permission::ControlServices));
+        assert!(Role::Operator.has(Permission::RefreshSnaps));
+        assert!(!Role::Operator.has(Permission::RemoveSnaps));
         assert!(!Role::Operator.has(Permission::ManageUsers));
     }
 
@@ -87,6 +95,8 @@ mod tests {
             Permission::ViewSnaps,
             Permission::ViewAudit,
             Permission::ControlServices,
+            Permission::RefreshSnaps,
+            Permission::RemoveSnaps,
             Permission::ManageUsers,
         ] {
             assert!(Role::Admin.has(p));
